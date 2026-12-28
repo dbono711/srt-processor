@@ -48,3 +48,12 @@ logs/
 # Docker
 Dockerfile
 docker-compose*.yml
+
+# Session captures
+srt/*
+!srt/.gitkeep
+
+# Local secrets and settings
+secrets.env
+.env*
+.claude/

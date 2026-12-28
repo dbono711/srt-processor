@@ -56,6 +56,9 @@ class SrtProcessManager(ProcessManager):
         self.connection_established = False
         self.session_end_ts: Optional[float] = None
         self.connected_host: Optional[str] = None
+        self._probe_lock = threading.Lock()
+        self._probe_key: Any = None
+        self._probe_result: Optional[Dict[str, Any]] = None
 
     def start_process(
         self, version: str, mode: str, port: int, timeout: int, ip: str
@@ -84,22 +87,49 @@ class SrtProcessManager(ProcessManager):
         # -to: Set timeout in seconds for connection/activity
         # srt://ip:port?mode=: SRT URI with connection mode (listener/caller)
         # file://con: Output received stream to stdout, redirected to file
-        command = (
-            f"srt-live-transmit-v{version} -fullstats -statspf:csv -stats-report-frequency:100 "
-            f"-statsout:srt/received.ts.stats -loglevel:info -logfile:srt/received.ts.log "
-            f"-to:{timeout} srt://{ip}:{port}?mode={mode} file://con > srt/received.ts"
-        )
+        command = [
+            f"srt-live-transmit-v{version}",
+            "-fullstats",
+            "-statspf:csv",
+            "-stats-report-frequency:100",
+            "-statsout:srt/received.ts.stats",
+            "-loglevel:info",
+            "-logfile:srt/received.ts.log",
+            f"-to:{timeout}",
+            f"srt://{ip}:{port}?mode={mode}",
+            "file://con",
+        ]
         self.logger.info(f"Starting process with '{command}'")
-        self.process = subprocess.Popen(
-            command,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        with self._probe_lock:
+            self._probe_key = None
+            self._probe_result = None
+        self.connection_established = False
+
+        with open("srt/received.ts", "wb") as capture:
+            self.process = subprocess.Popen(
+                command, stdout=capture, stderr=subprocess.DEVNULL
+            )
         self.session_end_ts = time.time() + timeout
         self.connected_host = None
         threading.Thread(target=self.monitor_connection_status).start()
+
+    def end_session(self) -> None:
+        """
+        Stop the SRT process, if still running, and clear the session state.
+
+        Returns:
+            None
+        """
+        if self.check_if_running():
+            self.stop_process()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+        self.connection_established = False
+        self.session_end_ts = None
 
     def monitor_connection_status(self) -> None:
         """
@@ -157,19 +187,46 @@ class SrtProcessManager(ProcessManager):
 
         return self.session_end_ts - time.time()
 
-    def check_for_valid_mpeg_ts(self) -> Optional[bool]:
+    def probe_mpeg_ts(self) -> Optional[Dict[str, Any]]:
         """
-        Checks whether the specified file is a valid MPEG-TS (MPEG Transport Stream) format.
+        Get format and program details of the capture, running `ffprobe` only when needed.
 
-        This function uses `ffprobe` to analyze the format of the file located at "srt/received.ts".
-        It returns `True` if the file is identified as an MPEG-TS format, `False` if not, and `None`
-        if an error occurs during the process.
+        During a session, the first result that contains programs is reused until the
+        session ends. Otherwise, a result is reused until the file changes, so the
+        finished capture is probed once.
 
         Returns:
-            Optional[bool]:
-                - `True` if the file format is MPEG-TS.
-                - `False` if the file format is not MPEG-TS or format information is missing.
-                - `None` if an error occurs during the subprocess execution or JSON parsing.
+            Optional[Dict[str, Any]]: The `ffprobe` output, or None if the capture is
+            missing, empty or not a valid MPEG-TS.
+        """
+        with self._probe_lock:
+            running = self.check_if_running()
+            try:
+                stat = os.stat("srt/received.ts")
+            except FileNotFoundError:
+                return None
+
+            if stat.st_size == 0:
+                return None
+
+            key = "live" if running else (stat.st_size, stat.st_mtime_ns)
+            if key == self._probe_key:
+                return self._probe_result
+
+            result = self._run_ffprobe()
+            if not running or (result and result.get("programs")):
+                self._probe_key = key
+                self._probe_result = result
+
+            return result
+
+    def _run_ffprobe(self) -> Optional[Dict[str, Any]]:
+        """
+        Run `ffprobe` on the capture.
+
+        Returns:
+            Optional[Dict[str, Any]]: The `ffprobe` output, or None if it failed or
+            the capture is not a valid MPEG-TS.
         """
         try:
             result = subprocess.run(
@@ -178,48 +235,6 @@ class SrtProcessManager(ProcessManager):
                     "-v",
                     "error",
                     "-show_format",
-                    "-of",
-                    "json",
-                    "srt/received.ts",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-
-            output = json.loads(result.stdout)
-            if "format" in output and "format_name" in output["format"]:
-                if output["format"]["format_name"] == "mpegts":
-                    return True
-
-            return False
-
-        except subprocess.CalledProcessError as e:
-            self.logger.info(f"An error occurred while checking the file: {e}")
-            return None
-        except json.JSONDecodeError as e:
-            self.logger.info(f"Failed to parse JSON output: {e}")
-            return None
-
-    def show_mpeg_ts_programs(self) -> Optional[Dict[str, Any]]:
-        """
-        Retrieves the MPEG-TS (MPEG Transport Stream) programs from the specified file.
-
-        This function uses `ffprobe` to extract program information from the file located at "srt/received.ts".
-        It returns the program details in JSON format if available, or `None` if no programs are found or
-        if an error occurs during the process.
-
-        Returns:
-            Optional[Dict[str, Any]]:
-                - A dictionary containing the programs information if programs are found.
-                - `None` if no programs are found or if an error occurs during the subprocess execution or JSON parsing.
-        """
-        try:
-            result = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
                     "-show_programs",
                     "-of",
                     "json",
@@ -228,20 +243,20 @@ class SrtProcessManager(ProcessManager):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                timeout=10,
             )
-
             output = json.loads(result.stdout)
-            if "programs" in output:
-                return output
-
-            return None
-
-        except subprocess.CalledProcessError as e:
-            self.logger.info(f"An error occurred while checking the file: {e}")
+        except subprocess.TimeoutExpired:
+            self.logger.error("ffprobe timed out.")
             return None
         except json.JSONDecodeError as e:
             self.logger.info(f"Failed to parse JSON output: {e}")
             return None
+
+        if output.get("format", {}).get("format_name") != "mpegts":
+            return None
+
+        return output
 
     def capture_preview_frame(
         self, output_path: str = "srt/frame.jpg", seek_offset: float = 3.0

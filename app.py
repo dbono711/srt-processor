@@ -6,6 +6,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from analysis import downsample, extract_metric_docs, summarize_session
 from loggerfactory import LoggerFactory
 from openai import OpenAI
 from process_manager import SrtProcessManager
@@ -74,16 +75,18 @@ def _srt_countdown_fragment(srt_manager: SrtProcessManager) -> None:
     """
     remaining = srt_manager.get_session_remaining_seconds()
     if remaining is None:
-        return
-
-    if remaining <= 0:
-        logger.info("SRT processes timed out...Cleaning up.")
-        srt_manager.connection_established = False
-        srt_manager.session_end_ts = None
+        # ended from another browser tab; a full rerun stops this tab's polling
         st.rerun()
-        return
 
-    st.button("Terminate session", type="primary")
+    if remaining <= 0 or not srt_manager.check_if_running():
+        logger.info("SRT session ended...Cleaning up.")
+        srt_manager.end_session()
+        st.rerun()
+
+    if st.button("Terminate session", type="primary"):
+        srt_manager.end_session()
+        st.rerun()
+
     st.warning(f"SRT session expires in ```{int(remaining)}``` seconds")
 
     if srt_manager.get_connection_status() and srt_manager.connected_host:
@@ -220,7 +223,12 @@ def _display_rtt_jitter_metrics(data: pd.DataFrame) -> None:
     Args:
         data (pd.DataFrame): The processed statistics data
     """
-    with st.expander("Round-Trip Time (RTT) & Jitter"):
+    with st.expander(
+        "Round-Trip Time (RTT) & Jitter", key="rtt_expander", on_change="rerun"
+    ) as section:
+        if not section.open:
+            return
+
         st.write(
             """
             ```Round-Trip Time``` and ```Jitter``` are key metrics for performance in an SRT
@@ -248,7 +256,7 @@ def _display_rtt_jitter_metrics(data: pd.DataFrame) -> None:
 
         # Remove rows with missing values in any of the three columns
         # This ensures clean data for plotting without gaps or errors
-        rtt_jitter_data = rtt_jitter_data.dropna()
+        rtt_jitter_data = downsample(rtt_jitter_data.dropna(), ["msRTT", "jitter"])
 
         # Transform data from wide to long format for multi-line Plotly visualization
         # This creates a single 'Value' column with separate rows for each metric
@@ -289,7 +297,12 @@ def _display_bandwidth_metrics(data: pd.DataFrame) -> None:
     Args:
         data (pd.DataFrame): The processed statistics data
     """
-    with st.expander("Available Bandwidth & Receive Rate"):
+    with st.expander(
+        "Available Bandwidth & Receive Rate", key="bandwidth_expander", on_change="rerun"
+    ) as section:
+        if not section.open:
+            return
+
         st.write(
             """
             The ```Available Bandwidth``` indicates the maximum potential data transfer
@@ -314,12 +327,7 @@ def _display_bandwidth_metrics(data: pd.DataFrame) -> None:
 
         # Remove rows with missing values in any of the three columns
         # This ensures clean data for plotting without gaps or errors
-        bandwidth_data = bandwidth_data.dropna()
-
-
-        # Convert bandwidth from Kbps to Mbps for consistent units with receive rate
-        # mbpsBandwidth appears to be in Kbps despite the name, so divide by 1000
-        bandwidth_data["mbpsBandwidth"] = bandwidth_data["mbpsBandwidth"] / 1000
+        bandwidth_data = downsample(bandwidth_data.dropna(), ["mbpsBandwidth", "mbpsRecvRate"])
 
         # Transform data from wide to long format for Plotly visualization
         # This creates a single 'Value' column with separate rows for each metric
@@ -356,7 +364,12 @@ def _display_buffer_metrics(data: pd.DataFrame) -> None:
     Args:
         data (pd.DataFrame): The processed statistics data
     """
-    with st.expander("Available Receive Buffer & Receive Buffer"):
+    with st.expander(
+        "Available Receive Buffer & Receive Buffer", key="buffer_expander", on_change="rerun"
+    ) as section:
+        if not section.open:
+            return
+
         st.write(
             """
             The ```Available Receive Buffer``` represents how much of the
@@ -379,7 +392,7 @@ def _display_buffer_metrics(data: pd.DataFrame) -> None:
 
         # Remove rows with missing values in any of the three columns
         # This ensures clean data for plotting without gaps or errors
-        buffer_data = buffer_data.dropna()
+        buffer_data = downsample(buffer_data.dropna(), ["byteAvailRcvBuf", "msRcvBuf"])
 
         # Create the chart with dual y-axes
         buffer_chart = px.line(
@@ -442,7 +455,12 @@ def _display_packet_metrics(data: pd.DataFrame) -> None:
     Args:
         data (pd.DataFrame): The processed statistics data
     """
-    with st.expander("Packet Statistics"):
+    with st.expander(
+        "Packet Statistics", key="packet_expander", on_change="rerun"
+    ) as section:
+        if not section.open:
+            return
+
         st.write(
             """
             The ```Packets Received``` indicates the total number of packets successfully
@@ -461,7 +479,7 @@ def _display_packet_metrics(data: pd.DataFrame) -> None:
 
         # Remove rows with missing values in any of the three columns
         # This ensures clean data for plotting without gaps or errors
-        packet_data = packet_data.dropna()
+        packet_data = downsample(packet_data.dropna(), ["pktRecv", "pktRcvLoss", "pktRcvDrop", "pktRcvRetrans"])
 
         # Transform data from wide to long format for multi-line Plotly visualization
         # This allows plotting all packet metrics on the same chart with separate lines
@@ -503,12 +521,11 @@ def _display_packet_metrics(data: pd.DataFrame) -> None:
         )
 
 
-@st.fragment(run_every="5s")
 def _display_frame_preview(srt_manager: SrtProcessManager) -> None:
     """Display a live preview frame captured from the in-progress MPEG-TS capture.
 
-    Reruns on its own 5s cadence (via st.fragment) independent of the rest of
-    the app, so the preview doesn't need any other widget interaction to
+    Run as a fragment on its own 5s cadence during a session, independent of
+    the rest of the app, so the preview doesn't need any other widget interaction to
     refresh, and other widgets aren't slowed down by it either.
 
     Args:
@@ -518,7 +535,7 @@ def _display_frame_preview(srt_manager: SrtProcessManager) -> None:
         st.info("Frame preview will appear once an SRT session is active.")
         return
 
-    if not srt_manager.check_for_valid_mpeg_ts():
+    if srt_manager.probe_mpeg_ts() is None:
         st.info("Waiting for a valid MPEG-TS stream to preview...")
         return
 
@@ -536,19 +553,18 @@ def _display_transport_stream_data(srt_manager: SrtProcessManager) -> None:
     Args:
         srt_manager (SrtProcessManager): The SRT process manager instance
     """
-    if srt_manager.check_for_valid_mpeg_ts():
-        programs = srt_manager.show_mpeg_ts_programs()
-
+    capture_info = srt_manager.probe_mpeg_ts()
+    if capture_info is not None:
         # Extract and display programs data
-        programs_data = programs["programs"]
+        programs_data = capture_info.get("programs", [])
         programs_df = pd.DataFrame([
             {
-                "program_id": p["program_id"],
-                "program_num": p["program_num"],
-                "nb_streams": p["nb_streams"],
-                "pmt_pid": p["pmt_pid"],
-                "pcr_pid": p["pcr_pid"],
-                "service_name": p["tags"]["service_name"]
+                "program_id": p.get("program_id"),
+                "program_num": p.get("program_num"),
+                "nb_streams": p.get("nb_streams"),
+                "pmt_pid": p.get("pmt_pid"),
+                "pcr_pid": p.get("pcr_pid"),
+                "service_name": p.get("tags", {}).get("service_name")
             }
             for p in programs_data
         ])
@@ -557,7 +573,7 @@ def _display_transport_stream_data(srt_manager: SrtProcessManager) -> None:
         # Extract and display streams data efficiently
         streams_data = []
         for program in programs_data:
-            for stream in program["streams"]:
+            for stream in program.get("streams", []):
                 # Extract only the fields we need
                 stream_info = {
                     "index": stream.get("index"),
@@ -579,37 +595,46 @@ def _display_transport_stream_data(srt_manager: SrtProcessManager) -> None:
         streams_df = pd.DataFrame(streams_data)
         st.dataframe(streams_df, hide_index=True, width="stretch")
 
-        # Add download button
-        with open("srt/received.ts", "rb") as file:
-            st.download_button(
-                label="Download MPEG-TS",
-                data=file,
-                file_name="received.ts",
-            )
+        # Add download button; the callable defers reading the file until it's clicked
+        st.download_button(
+            label="Download MPEG-TS",
+            data=lambda: open("srt/received.ts", "rb"),
+            file_name="received.ts",
+            on_click="ignore",
+        )
     else:
         st.warning("Awaiting complete MPEG-TS data...")
 
 
 def _display_raw_data(data: pd.DataFrame) -> None:
-    """Display raw session data in a dataframe.
+    """Display the most recent raw session data in a dataframe.
 
     Args:
         data (pd.DataFrame): The processed statistics data
     """
-    st.dataframe(data, width="stretch", hide_index=True)
+    if len(data) > _RAW_DATA_ROWS:
+        st.caption(f"Showing the latest {_RAW_DATA_ROWS:,} of {len(data):,} rows.")
+        st.download_button(
+            label="Download all rows (CSV)",
+            data=lambda: open(_SRT_STATS, "rb"),
+            file_name="received.ts.stats.csv",
+            on_click="ignore",
+        )
+
+    st.dataframe(data.tail(_RAW_DATA_ROWS), width="stretch", hide_index=True)
 
 
 @st.cache_data(show_spinner="Analyzing SRT session data with AI...", max_entries=10)
-def _generate_llm_summary(csv_data: str, api_key: str) -> str:
-    """Call the OpenAI Responses API to analyze one session's CSV data.
+def _generate_llm_summary(session_summary: str, api_key: str) -> str:
+    """Call the OpenAI Responses API to analyze one session's statistics.
 
-    csv_data is part of the cache key (along with api_key), so a different
+    session_summary is part of the cache key (along with api_key), so a different
     session's data produces a fresh call instead of reusing a stale result
     from an earlier session. Returns text rather than rendering directly, so
     the caller controls when/whether it's displayed.
 
     Args:
-        csv_data (str): Raw SRT session statistics CSV content to analyze.
+        session_summary (str): Condensed SRT session statistics to analyze.
         api_key (str): OpenAI API key.
 
     Returns:
@@ -633,6 +658,13 @@ def _generate_llm_summary(csv_data: str, api_key: str) -> str:
         - Buffer metrics (available receive buffer, receive buffer time)
         - Packet statistics (received, lost, dropped, retransmitted)
         - Session duration and connection details
+
+        The statistics are condensed from the full session, not raw samples:
+        - **Packet totals** cover the whole session
+        - **Metric statistics** give min, mean, p95 and max per metric
+        - **Trend by time bucket** splits the session into equal time periods; packet columns are counts within each bucket, and a bucket with 0 samples means no data was reported in that period
+        - **Worst intervals** are the individual samples with the highest RTT, loss or drops; packet columns are counts since the previous sample
+        - **jitter** is the absolute change in msRTT between consecutive samples
 
         # Instructions
         ## Analysis Guidelines
@@ -678,7 +710,7 @@ def _generate_llm_summary(csv_data: str, api_key: str) -> str:
     statistics_doc = ""
     try:
         with open("statistics.md", "r") as f:
-            statistics_doc = f.read()
+            statistics_doc = extract_metric_docs(f.read())
     except FileNotFoundError:
         logger.warning("statistics.md not found - analysis will proceed without detailed metric definitions")
 
@@ -687,26 +719,29 @@ def _generate_llm_summary(csv_data: str, api_key: str) -> str:
         f"""# SRT Statistics Documentation Context
         {statistics_doc}
 
-        # SRT Session CSV Data to Analyze
-        {csv_data}
+        # SRT Session Statistics to Analyze
+        {session_summary}
     """
 
     response = client.responses.create(
-        model="gpt-5-mini",
+        model="gpt-6.1-terra",
         instructions=instructions,
-        input=f"Using the SRT statistics documentation provided as context, analyze this SRT session CSV data and provide detailed insights:\n\n{analysis_input}"
+        input=f"Using the SRT statistics documentation provided as context, analyze these SRT session statistics and provide detailed insights:\n\n{analysis_input}"
     )
 
     return response.output_text
 
 
-def _display_llm_summary() -> None:
+def _display_llm_summary(data: pd.DataFrame) -> None:
     """Button-gated trigger for the LLM summary, persisted across reruns.
 
     Replaces the previous automatic-on-every-rerun behavior: the OpenAI call
     now only happens when the user explicitly clicks "Generate Summary". The
     result is stored in st.session_state so it keeps displaying across
     unrelated reruns/tab switches without needing to re-click.
+
+    Args:
+        data (pd.DataFrame): The processed statistics data
     """
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
@@ -717,10 +752,9 @@ def _display_llm_summary() -> None:
 
     if st.button("Generate Summary", key="generate_llm_summary"):
         try:
-            with open(_SRT_STATS, "r") as f:
-                csv_data = f.read()
-
-            st.session_state["llm_summary_text"] = _generate_llm_summary(csv_data, api_key)
+            st.session_state["llm_summary_text"] = _generate_llm_summary(
+                summarize_session(data), api_key
+            )
         except Exception as e:
             st.session_state["llm_summary_text"] = None
             st.error(f"LLM Analysis failed: {str(e)}")
@@ -731,11 +765,10 @@ def _display_llm_summary() -> None:
         st.markdown(st.session_state["llm_summary_text"])
 
 
-@st.fragment(run_every="3s")
 def _display_session_content(srt_manager: SrtProcessManager) -> None:
     """Render the main content area: awaiting-data placeholder, error, or the tabs.
 
-    Reruns on its own 3s cadence (via st.fragment) so this picks up a
+    Run as a fragment on its own 3s cadence during a session, so this picks up a
     session's stats file appearing/updating on its own, instead of staying
     on "Awaiting SRT session to begin..." until some unrelated widget
     interaction happens to trigger a full script rerun.
@@ -762,30 +795,36 @@ def _display_session_content(srt_manager: SrtProcessManager) -> None:
 
         _display_session_metrics(data)
 
-        # create tabs
+        # create tabs; only the open tab's content is rendered
         summary, charts, transport_stream, raw_data = st.tabs(
-            ["Summary", "Charts", "Transport Stream", "Raw Session Data"]
+            ["Summary", "Charts", "Transport Stream", "Raw Session Data"],
+            key="session_tabs",
+            on_change="rerun",
         )
 
         # summary tab content
-        with summary:
-            _display_llm_summary()
+        if summary.open:
+            with summary:
+                _display_llm_summary(data)
 
         # session tab content
-        with charts:
-            # display detailed metrics in expandable sections
-            _display_rtt_jitter_metrics(data)
-            _display_bandwidth_metrics(data)
-            _display_buffer_metrics(data)
-            _display_packet_metrics(data)
+        if charts.open:
+            with charts:
+                # display detailed metrics in expandable sections
+                _display_rtt_jitter_metrics(data)
+                _display_bandwidth_metrics(data)
+                _display_buffer_metrics(data)
+                _display_packet_metrics(data)
 
         # transport stream tab content
-        with transport_stream:
-            _display_transport_stream_data(srt_manager)
+        if transport_stream.open:
+            with transport_stream:
+                _display_transport_stream_data(srt_manager)
 
         # raw data tab content
-        with raw_data:
-            _display_raw_data(data)
+        if raw_data.open:
+            with raw_data:
+                _display_raw_data(data)
 
 
 # Main content start
@@ -804,22 +843,24 @@ st.markdown(
 )
 
 _SRT_STATS = "./srt/received.ts.stats"
+_RAW_DATA_ROWS = 1000
 
 toolbox = Toolbox()
 logger = LoggerFactory.get_logger("app", log_level="WARNING")
 srt_manager = _get_srt_process_manager(logger)
 
 # determine the state of 'submit_disabled' based on whether a session is actively running,
-# rather than the transient 'srt_submitted' click flag, since starting a session no longer
-# blocks the script until it completes
-st.session_state["submit_disabled"] = srt_manager.check_if_running()
+# rather than the transient 'srt_submitted' click flag, since starting a session does not
+# block the script until it completes
+session_running = srt_manager.check_if_running()
+st.session_state["submit_disabled"] = session_running
 
 # initialize sidebar
 with st.sidebar.container():
 
     # SRT version selection
     srt_version = st.radio(
-        "Select version", ["1.5.3", "1.5.0", "1.4.4"], horizontal=True, index=0
+        "Select version", ["1.5.5", "1.5.6", "1.5.7"], horizontal=True, index=0
     )
 
     # SRT mode selection
@@ -922,7 +963,7 @@ with st.sidebar.container():
     # live preview lives here (rather than the Transport Stream tab) so it's visible
     # even before any stats data exists yet - e.g. on the very first session, before
     # the main content area has anything to show
-    _display_frame_preview(srt_manager)
+    st.fragment(_display_frame_preview, run_every="5s" if session_running else None)(srt_manager)
 
 # handle submitted session
 if st.session_state.srt_submitted:
@@ -937,6 +978,8 @@ if st.session_state.srt_submitted:
         netem=netem,
         delay=delay if netem else None,
     )
+    # rerun so the page picks up the running session: polling on, Submit disabled
+    st.rerun()
 
 # render the countdown for an active session on every rerun, not just the one where
 # the session was started, so the fragment stays alive across unrelated reruns
@@ -944,4 +987,5 @@ if srt_manager.session_end_ts is not None:
     _srt_countdown_fragment(srt_manager)
 
 # display tabs and their content
-_display_session_content(srt_manager)
+# (polls only during a session; the countdown triggers a final full rerun when it ends)
+st.fragment(_display_session_content, run_every="3s" if session_running else None)(srt_manager)

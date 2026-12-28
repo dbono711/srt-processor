@@ -48,6 +48,8 @@ class LoggerFactory(object):
         # set the logging level based on the user selection
         if log_level == "INFO":
             LoggerFactory._LOG.setLevel(logging.INFO)
+        elif log_level == "WARNING":
+            LoggerFactory._LOG.setLevel(logging.WARNING)
         elif log_level == "ERROR":
             LoggerFactory._LOG.setLevel(logging.ERROR)
         elif log_level == "DEBUG":

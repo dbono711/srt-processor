@@ -29,7 +29,7 @@ RUN git clone https://github.com/Haivision/srt.git /opt/srt
 RUN mkdir -p /root/.local/bin
 
 # Define the SRT versions to build
-ARG SRT_VERSIONS="v1.4.4 v1.5.0 v1.5.3"
+ARG SRT_VERSIONS="v1.5.5 v1.5.6 v1.5.7"
 
 # Loop through each version, checkout, build in a version-specific 'build' directory, and copy binary
 RUN for version in ${SRT_VERSIONS}; do \
@@ -38,7 +38,7 @@ RUN for version in ${SRT_VERSIONS}; do \
     mkdir -p build_$version && \
     cd build_$version && \
     cmake .. && \
-    make && \
+    make -j$(nproc) && \
     cp /opt/srt/build_$version/srt-live-transmit /usr/local/bin/srt-live-transmit-$version && \
     chmod +x /usr/local/bin/srt-live-transmit-$version; \
     done
@@ -46,17 +46,21 @@ RUN for version in ${SRT_VERSIONS}; do \
 # Change the working directory to /app
 WORKDIR /app
 
+# Install the Python dependencies in srtuser's local directory, before copying the
+# app so code changes don't reinstall them
+COPY docker_requirements.txt .
+USER srtuser
+RUN pip install --user -r docker_requirements.txt
+
 # Copy the current directory contents into the container's /app directory
+USER root
 COPY . .
 
 # Set up permissions for srtuser
 RUN chown -R srtuser:srtuser /app
 
-# Switch to srtuser for installing Python dependencies
+# Switch to srtuser for running the app
 USER srtuser
-
-# Install the Python dependencies in srtuser's local directory
-RUN pip install --user -r docker_requirements.txt
 
 # Set PATH for non-root user to access binaries
 ENV PATH="/home/srtuser/.local/bin:/usr/local/bin:${PATH}"
