@@ -14,7 +14,7 @@ enableXsrfProtection = true
 enableWebsocketCompression = true
 
 [client]
-toolbarMode = "developer"
+toolbarMode = "auto"
 
 [logger]
 level = "error"
